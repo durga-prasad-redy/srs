@@ -1,7 +1,13 @@
-# SRS Edge Push Container (`srs-push-srt`)
+# SRS SRT Container (`srs-push-srt`)
 
-Edge-device container: ingests RTSP camera streams, serves them locally over
-RTMP / HTTP-FLV / WebRTC, and pushes them to a central SRS server over encrypted SRT.
+**One image, two roles.** `SRS_ROLE` picks which config the entrypoint runs:
+
+| `SRS_ROLE` | Config            | What it does                                              |
+|------------|-------------------|-----------------------------------------------------------|
+| `edge` (default) | `push.srt.conf`   | RTSP camera ingest → local RTMP/HTTP-FLV/WebRTC, plus encrypted SRT push to the server |
+| `server`   | `server.srt.conf` | Receives SRT from every edge → RTMP/WebRTC/DASH/HTTP-FLV  |
+
+Build once, ship the same image everywhere, and let env vars decide the role.
 
 Streams are named after the device, so many edge devices can push into one server
 without colliding:
@@ -16,10 +22,13 @@ without colliding:
 | File                  | Purpose                                                              |
 |-----------------------|----------------------------------------------------------------------|
 | `Dockerfile.push.srt` | Runtime image: Ubuntu 22.04 + FFmpeg 7.x + prebuilt SRS binary        |
-| `push.srt.conf`       | SRS config template (`$SRS_SERVER` / `$DEVICE_NAME` placeholders)     |
-| `entrypoint.sh`       | Validates env, runs `envsubst`, starts SRS, restarts it if it exits   |
+| `push.srt.conf`       | Edge config template (`$SRS_SERVER` / `$DEVICE_NAME` / `$CANDIDATE`)  |
+| `server.srt.conf`     | Server config template (`$CANDIDATE`)                                 |
+| `entrypoint.sh`       | Picks the role's template, validates env, runs `envsubst`, starts SRS, restarts it if it exits |
 | `objs/srs`            | Prebuilt SRS binary (must be Linux x86-64, built on the host)         |
 | `objs/nginx/html`     | Web player assets (`whep.html`, etc.)                                 |
+
+Both configs ship inside the image; only one is used per container.
 
 The image does **not** compile SRS — `objs/srs` must already exist in this directory.
 FFmpeg is installed from the `ubuntuhandbook1/ffmpeg7` PPA rather than copied from the
@@ -43,82 +52,114 @@ ls -la objs/srs objs/nginx/html
 file objs/srs        # expect: ELF 64-bit LSB ... x86-64
 ```
 
-## Run
+## Environment variables
 
-Two environment variables are **required**; the container exits immediately with an
-error message if either is missing.
+The entrypoint validates these and exits immediately with a usage message if a
+required one is missing.
 
-| Variable      | Meaning                                                              |
-|---------------|----------------------------------------------------------------------|
-| `SRS_SERVER`  | IP/hostname of the central SRS server receiving the SRT push         |
-| `DEVICE_NAME` | Unique name for this device. Allowed chars: `A-Z a-z 0-9 _ -`        |
+| Variable      | Role   | Required | Meaning                                                     |
+|---------------|--------|----------|-------------------------------------------------------------|
+| `SRS_ROLE`    | both   | no       | `edge` (default) or `server`                                 |
+| `CANDIDATE`   | both   | server only | IP browsers use to reach **this** container. Edge defaults to `192.168.100.10` |
+| `SRS_SERVER`  | edge   | yes      | IP/hostname of the SRS server receiving the SRT push         |
+| `DEVICE_NAME` | edge   | yes      | Unique name for this device. Allowed chars: `A-Z a-z 0-9 _ -`|
+
+`CANDIDATE` is the single most common cause of "WebRTC connects but shows nothing" —
+if it isn't an address the browser can route back to, the SDP exchange succeeds and
+media never arrives.
+
+## Run as edge
 
 ```bash
-podman run --rm -it \
-  --name srs-push \
+podman run -d --restart=always --name srs-edge \
+  -e SRS_ROLE=edge \
   -e SRS_SERVER=192.168.1.250 \
   -e DEVICE_NAME=edge01 \
+  -e CANDIDATE=192.168.100.10 \
+  --network host \
+  srs-push-srt:latest
+```
+
+Outbound: connects to `${SRS_SERVER}:10080/udp` for the SRT push.
+
+## Run as server
+
+```bash
+podman run -d --restart=always --name srs-server \
+  -e SRS_ROLE=server \
+  -e CANDIDATE=192.168.1.250 \
   -p 1935:1935 \
   -p 1985:1985 \
   -p 8080:8080 \
   -p 8000:8000/udp \
+  -p 10080:10080/udp \
   -p 9972:9972 \
   srs-push-srt:latest
 ```
 
-Ports:
+The server role adds **10080/udp** for SRT ingest — without it no edge can publish.
 
-| Port       | Protocol | Purpose                    |
-|------------|----------|----------------------------|
-| 1935/tcp   | RTMP     | Local publish/play         |
-| 1985/tcp   | HTTP     | SRS HTTP API               |
-| 8080/tcp   | HTTP     | Web player + HTTP-FLV      |
-| 8000/udp   | WebRTC   | Media (must be UDP)        |
-| 9972/tcp   | HTTP     | Prometheus exporter        |
+## Ports
 
-Outbound: the container connects to `${SRS_SERVER}:10080/udp` for the SRT push.
+| Port       | Protocol | Role   | Purpose                          |
+|------------|----------|--------|----------------------------------|
+| 1935/tcp   | RTMP     | both   | Publish / play                   |
+| 1985/tcp   | HTTP     | both   | SRS HTTP API **and WHIP/WHEP signalling** |
+| 8080/tcp   | HTTP     | both   | Web player + HTTP-FLV + DASH     |
+| 8000/udp   | WebRTC   | both   | Media (must be UDP)              |
+| 10080/udp  | SRT      | server | SRT ingest from edges            |
+| 9972/tcp   | HTTP     | both   | Prometheus exporter              |
 
-Run detached with automatic restart on host reboot:
-
-```bash
-podman run -d --restart=always --name srs-push \
-  -e SRS_SERVER=192.168.1.250 -e DEVICE_NAME=edge01 \
-  -p 1935:1935 -p 1985:1985 -p 8080:8080 -p 8000:8000/udp -p 9972:9972 \
-  srs-push-srt:latest
-```
+Publish **1985 and 8000/udp together** — WebRTC needs both. Signalling goes over TCP
+1985 (`/rtc/v1/whep/` is served by the HTTP API), media over UDP 8000. Omitting 1985
+makes WHEP fail with a connection refused that looks like a codec or player problem.
 
 ## Verify
 
-On startup the entrypoint prints the resolved configuration:
+On startup the entrypoint prints the resolved configuration. Edge:
 
 ```
+entrypoint: SRS_ROLE=edge
+entrypoint: CANDIDATE=192.168.100.10
 entrypoint: SRS_SERVER=192.168.1.250
 entrypoint: DEVICE_NAME=edge01
 entrypoint: streams=stream/edge01_visual, stream/edge01_thermal
-entrypoint: template=push.srt.conf -> /tmp/push.srt.run.conf
+entrypoint: template=push.srt.conf -> /tmp/srs.run.conf
 ```
 
-Check locally on the edge device:
+Server:
+
+```
+entrypoint: SRS_ROLE=server
+entrypoint: CANDIDATE=192.168.1.250
+entrypoint: template=server.srt.conf -> /tmp/srs.run.conf
+```
+
+Confirm the ports really got published, then that the stream exists:
 
 ```bash
-curl -s http://localhost:1985/api/v1/streams | head -40      # active streams
+podman port srs-edge                                         # 1985/tcp must be listed
+curl -s http://localhost:1985/api/v1/streams | python3 -m json.tool
 curl -sI http://localhost:8080/stream/edge01_visual.flv      # HTTP-FLV
 ```
 
-Play locally in a browser on the LAN:
+Play on the edge itself:
 
 ```
 http://<edge-ip>:8080/players/whep.html?app=stream&stream=edge01_visual
 http://<edge-ip>:8080/players/whep.html?app=stream&stream=edge01_thermal
 ```
 
-Play from the central server (after the SRT push connects):
+Play from the server (after the SRT push connects):
 
 ```
 http://<server-ip>:8080/players/whep.html?app=stream&stream=edge01_visual
 ```
 
-Do not add `&codec=hevc` unless the camera actually publishes H.265.
+Add `&codec=hevc` when the camera publishes H.265 — SRS advertises both H264 and H265
+tracks for RTMP-sourced streams (`srs_app_rtc_source.cpp:527-543`), so this works
+identically in both roles. Requesting a codec the stream doesn't carry fails the SDP
+exchange outright.
 
 ## Copy the image to another device
 
@@ -162,9 +203,10 @@ podman push registry.example.com/srs-push-srt:latest
 podman pull registry.example.com/srs-push-srt:latest
 ```
 
-After loading, run it exactly as in [Run](#run) — give **each device its own
-`DEVICE_NAME`** (`edge01`, `edge02`, …). The image is identical everywhere; only the
-env vars differ.
+The same image serves both roles — load it on the central server and every edge, then
+run it as in [Run as edge](#run-as-edge) / [Run as server](#run-as-server). Give each
+edge its own `DEVICE_NAME` (`edge01`, `edge02`, …) and its own `CANDIDATE`. Only the
+env vars and published ports differ.
 
 Note: `podman save`/`docker save` preserve the image architecture. This image is
 x86-64; it will not run on an ARM device (Raspberry Pi, Jetson) without rebuilding
@@ -172,21 +214,21 @@ x86-64; it will not run on an ARM device (Raspberry Pi, Jetson) without rebuildi
 
 ## Configuration you may need to edit
 
-These are hardcoded in `push.srt.conf` and are **not** environment variables. Edit the
-file and rebuild the image to change them.
+These are **not** environment variables. Edit the config and rebuild the image (or
+bind-mount it, see [Optional entrypoint overrides](#optional-entrypoint-overrides)).
 
-- **Camera RTSP URLs** — both ingests currently point at
-  `rtsp://192.168.100.54/live1.sdp`. Set the thermal camera to its own URL.
-- **WebRTC candidate** — `candidate 192.168.100.10;` must be the IP browsers use to
-  reach *this* edge device, otherwise local WHEP playback fails.
-- **SRT passphrase** — `passphrase=ChangeMeSRT1&pbkeylen=16` must match
-  `passphrase` / `pbkeylen` in the server's `server.srt.conf`. Change it from the
-  default. Passphrase length must be 10–79 chars; `pbkeylen` 16/24/32 = AES-128/192/256.
+- **Camera RTSP URLs** (`push.srt.conf`) — both ingests currently point at the same
+  source, `rtsp://192.168.100.54/live1.sdp`. Give the thermal camera its own URL;
+  two FFmpeg processes pulling one RTSP source can exceed the camera's session limit.
+- **SRT passphrase** — `passphrase=ChangeMeSRT1&pbkeylen=16` in `push.srt.conf` must
+  match `passphrase` / `pbkeylen` in `server.srt.conf`. Change it from the default.
+  Passphrase length must be 10–79 chars; `pbkeylen` 16/24/32 = AES-128/192/256.
+  **Both files are in this directory — change them together or the push is rejected.**
 
 ## Logging
 
-Logging is **disabled** in `push.srt.conf`. Three separate mechanisms are involved —
-turning one off does not touch the others.
+Logging is **disabled** in both `push.srt.conf` and `server.srt.conf`. Three separate
+mechanisms are involved — turning one off does not touch the others.
 
 | Log source            | Directive                            | Where it went before          |
 |-----------------------|--------------------------------------|-------------------------------|
@@ -241,47 +283,60 @@ podman run --rm -it \
 
 ## Troubleshooting
 
-**Container exits instantly with `ERROR: DEVICE_NAME is not set`**
-Pass `-e DEVICE_NAME=...`. Both `SRS_SERVER` and `DEVICE_NAME` are mandatory.
+**Container exits instantly with `ERROR: SRS_ROLE must be 'edge' or 'server'`**
+Typo in `SRS_ROLE`. Only those two values are accepted; unset means `edge`.
+
+**`ERROR: DEVICE_NAME is not set` / `ERROR: SRS_SERVER is not set`**
+Edge role only — both are mandatory there. If you meant to run the receiver, pass
+`-e SRS_ROLE=server` instead.
+
+**`ERROR: CANDIDATE is not set`**
+Server role requires it. Set it to the IP browsers use to reach the server.
 
 **`ERROR: DEVICE_NAME must contain only [A-Za-z0-9_-]`**
 The name becomes part of an RTMP path and an SRT streamid. Drop spaces, dots and
 slashes — use `edge-01` or `edge_01`.
 
-**Stream appears locally but not on the server**
-Check the SRT leg: passphrase/pbkeylen mismatch, or UDP 10080 blocked to the server.
-`podman logs srs-push` shows the FFmpeg exec output.
+**WHEP returns nothing / connection refused**
+Check `podman port <name>` for **1985/tcp**. WebRTC signalling lives on the HTTP API
+port, not 8080. A missing `-p 1985:1985` looks exactly like a codec or player fault.
 
-**No local WebRTC playback**
-Almost always the `candidate` value or UDP 8000 not being published (`-p 8000:8000/udp`).
+**Stream appears locally but not on the server**
+Check the SRT leg: passphrase/pbkeylen mismatch, or UDP 10080 not published on the
+**server** container (`-p 10080:10080/udp`) / blocked by a firewall.
+
+**WebRTC connects but the video stays black**
+`CANDIDATE` doesn't match an address the browser can route back to, or 8000/udp isn't
+published. Confirm with `podman exec <name> grep candidate /tmp/srs.run.conf`.
 
 **Inspect the substituted config inside a running container**
 
 ```bash
-podman exec srs-push cat /tmp/push.srt.run.conf
+podman exec <name> cat /tmp/srs.run.conf
 ```
 
 **SRS keeps restarting**
 The entrypoint restarts SRS every 2s if it exits. Tune with
-`-e SRS_RESTART_DELAY=10`. Read `podman logs srs-push` for the underlying error —
-a config syntax error will loop forever.
+`-e SRS_RESTART_DELAY=10`. Read `podman logs <name>` for the underlying error —
+a config syntax error will loop forever. Logs are off by default; re-enable them with
+the env vars in [Logging](#logging).
 
 ## Optional entrypoint overrides
 
-| Variable             | Default                  | Purpose                          |
-|----------------------|--------------------------|----------------------------------|
-| `SRS_CONF_TEMPLATE`  | `push.srt.conf`          | Config template path             |
-| `SRS_CONF_RUNTIME`   | `/tmp/push.srt.run.conf` | Where the substituted config goes|
-| `SRS_BIN`            | `./objs/srs`             | SRS binary path                  |
-| `SRS_RESTART_DELAY`  | `2`                      | Seconds to wait before restart   |
+| Variable             | Default                             | Purpose                          |
+|----------------------|-------------------------------------|----------------------------------|
+| `SRS_CONF_TEMPLATE`  | per role: `push.srt.conf` / `server.srt.conf` | Config template path   |
+| `SRS_CONF_RUNTIME`   | `/tmp/srs.run.conf`                 | Where the substituted config goes|
+| `SRS_BIN`            | `./objs/srs`                        | SRS binary path                  |
+| `SRS_RESTART_DELAY`  | `2`                                 | Seconds to wait before restart   |
 
 Mounting a modified config without rebuilding:
 
 ```bash
 podman run --rm -it \
-  --name srs \
-  -e SRS_SERVER=192.168.1.250 -e DEVICE_NAME=edge01 \
+  --name srs-edge \
+  -e SRS_SERVER=192.168.1.250 -e DEVICE_NAME=edge01 -e CANDIDATE=192.168.100.10 \
   -v ./push.srt.conf:/usr/local/srs/push.srt.conf:ro \
-  -p 1935:1935  -p 1985:1985 -p 8080:8080 -p 8000:8000/udp \
+  -p 1935:1935 -p 1985:1985 -p 8080:8080 -p 8000:8000/udp \
   srs-push-srt:latest
 ```

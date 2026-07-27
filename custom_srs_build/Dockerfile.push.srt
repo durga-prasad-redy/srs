@@ -1,16 +1,28 @@
-# trunk/Dockerfile.push.srt
-# Edge push container: RTSP ingest → local RTMP/WebRTC + encrypted SRT push.
+# Dockerfile.push.srt
+# One image, two roles — selected at runtime with SRS_ROLE:
+#   edge   (default) RTSP ingest → local RTMP/WebRTC + encrypted SRT push (push.srt.conf)
+#   server           SRT receive → RTMP/WebRTC/DASH/HTTP-FLV            (server.srt.conf)
 # Runtime image from prebuilt trunk packages (srs + nginx html).
 # FFmpeg 7.x is installed from PPA (same source as host: ubuntuhandbook1/ffmpeg7).
 #
-# Build (from trunk/):
+# Build (from custom_srs_build/):
 #   podman build -f Dockerfile.push.srt -t srs-push-srt .
 #
-# Run (SRS_SERVER = SRT receive server IP, DEVICE_NAME = unique name for this device):
+# Run as edge (SRS_SERVER = SRT receive server IP, DEVICE_NAME = unique device name):
 #   podman run --rm -it \
+#     -e SRS_ROLE=edge \
 #     -e SRS_SERVER=192.168.1.250 \
 #     -e DEVICE_NAME=edge01 \
+#     -e CANDIDATE=192.168.100.10 \
 #     -p 1935:1935 -p 1985:1985 -p 8080:8080 -p 8000:8000/udp -p 9972:9972 \
+#     srs-push-srt
+#
+# Run as server (CANDIDATE = IP browsers use to reach this server):
+#   podman run --rm -it \
+#     -e SRS_ROLE=server \
+#     -e CANDIDATE=192.168.1.250 \
+#     -p 1935:1935 -p 1985:1985 -p 8080:8080 -p 8000:8000/udp \
+#     -p 10080:10080/udp -p 9972:9972 \
 #     srs-push-srt
 #
 # Streams published to the server: stream/${DEVICE_NAME}_visual, stream/${DEVICE_NAME}_thermal
@@ -43,7 +55,9 @@ WORKDIR /usr/local/srs
 # Do NOT COPY host objs/ffmpeg — it pulls host .so deps. Use apt FFmpeg 7 instead.
 COPY objs/srs              /usr/local/srs/objs/srs
 COPY objs/nginx            /usr/local/srs/objs/nginx
+# Both role configs ship in the image; SRS_ROLE picks one at runtime.
 COPY push.srt.conf         /usr/local/srs/push.srt.conf
+COPY server.srt.conf       /usr/local/srs/server.srt.conf
 COPY entrypoint.sh         /usr/local/srs/entrypoint.sh
 
 RUN mkdir -p /usr/local/srs/objs/ffmpeg/bin \
@@ -52,9 +66,10 @@ RUN mkdir -p /usr/local/srs/objs/ffmpeg/bin \
     && chmod +x /usr/local/srs/objs/srs /usr/local/srs/entrypoint.sh \
     && objs/ffmpeg/bin/ffmpeg -version | head -1
 
-# RTMP, HTTP API, HTTP server, WebRTC UDP, Prometheus exporter
-EXPOSE 1935 1985 8080 8000/udp 9972
+# RTMP, HTTP API, HTTP server, WebRTC UDP, SRT UDP (server role), Prometheus exporter
+EXPOSE 1935 1985 8080 8000/udp 10080/udp 9972
 
-# SRS_SERVER and DEVICE_NAME must be provided at runtime
-# (podman/docker -e SRS_SERVER=... -e DEVICE_NAME=...).
+# Role and its required vars must be provided at runtime:
+#   edge:   -e SRS_SERVER=... -e DEVICE_NAME=...
+#   server: -e SRS_ROLE=server -e CANDIDATE=...
 ENTRYPOINT ["./entrypoint.sh"]
