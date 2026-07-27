@@ -1,0 +1,60 @@
+# trunk/Dockerfile.push.srt
+# Edge push container: RTSP ingest → local RTMP/WebRTC + encrypted SRT push.
+# Runtime image from prebuilt trunk packages (srs + nginx html).
+# FFmpeg 7.x is installed from PPA (same source as host: ubuntuhandbook1/ffmpeg7).
+#
+# Build (from trunk/):
+#   podman build -f Dockerfile.push.srt -t srs-push-srt .
+#
+# Run (SRS_SERVER = SRT receive server IP, DEVICE_NAME = unique name for this device):
+#   podman run --rm -it \
+#     -e SRS_SERVER=192.168.1.250 \
+#     -e DEVICE_NAME=edge01 \
+#     -p 1935:1935 -p 1985:1985 -p 8080:8080 -p 8000:8000/udp -p 9972:9972 \
+#     srs-push-srt
+#
+# Streams published to the server: stream/${DEVICE_NAME}_visual, stream/${DEVICE_NAME}_thermal
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    SRS_DAEMON=off \
+    SRS_IN_DOCKER=on
+
+# FFmpeg 7+ (not Ubuntu default 4.4) + gettext for envsubst.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        gnupg \
+        software-properties-common \
+        libstdc++6 \
+        gettext-base \
+    && add-apt-repository -y ppa:ubuntuhandbook1/ffmpeg7 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+    && ffmpeg -version | head -1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /usr/local/srs
+
+# Preserve project folder structure under /usr/local/srs
+#   objs/srs
+#   objs/nginx/html/...
+#   objs/ffmpeg/bin/ffmpeg  -> /usr/bin/ffmpeg (7.x from apt)
+# Do NOT COPY host objs/ffmpeg — it pulls host .so deps. Use apt FFmpeg 7 instead.
+COPY objs/srs              /usr/local/srs/objs/srs
+COPY objs/nginx            /usr/local/srs/objs/nginx
+COPY push.srt.conf         /usr/local/srs/push.srt.conf
+COPY entrypoint.sh         /usr/local/srs/entrypoint.sh
+
+RUN mkdir -p /usr/local/srs/objs/ffmpeg/bin \
+    && ln -sf /usr/bin/ffmpeg /usr/local/srs/objs/ffmpeg/bin/ffmpeg \
+    && ln -sf /usr/bin/ffmpeg /usr/local/bin/ffmpeg \
+    && chmod +x /usr/local/srs/objs/srs /usr/local/srs/entrypoint.sh \
+    && objs/ffmpeg/bin/ffmpeg -version | head -1
+
+# RTMP, HTTP API, HTTP server, WebRTC UDP, Prometheus exporter
+EXPOSE 1935 1985 8080 8000/udp 9972
+
+# SRS_SERVER and DEVICE_NAME must be provided at runtime
+# (podman/docker -e SRS_SERVER=... -e DEVICE_NAME=...).
+ENTRYPOINT ["./entrypoint.sh"]
