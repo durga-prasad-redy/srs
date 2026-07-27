@@ -183,6 +183,62 @@ file and rebuild the image to change them.
   `passphrase` / `pbkeylen` in the server's `server.srt.conf`. Change it from the
   default. Passphrase length must be 10–79 chars; `pbkeylen` 16/24/32 = AES-128/192/256.
 
+## Logging
+
+Logging is **disabled** in `push.srt.conf`. Three separate mechanisms are involved —
+turning one off does not touch the others.
+
+| Log source            | Directive                            | Where it went before          |
+|-----------------------|--------------------------------------|-------------------------------|
+| SRS server log        | `srs_log_tank` / `srs_log_file`      | stdout (`podman logs`)        |
+| FFmpeg *ingest* log   | `ff_log_dir` / `ff_log_level`        | `objs/ffmpeg-ingest-*.log`    |
+| FFmpeg *exec* (SRT)   | redirect tokens on the `publish` line| stdout (`podman logs`)        |
+
+**SRS server log.** `srs_log_tank` accepts only `console` or a filename-based mode —
+there is no `disable` value. In `srs_app_config.cpp`, `get_log_tank_file()` returns
+`arg0() != "console"`, so writing `srs_log_tank disable;` silently switches SRS to
+*file* logging (`./objs/srs.log`) — the opposite of what it looks like. To actually
+drop the logs, send the file to `/dev/null`:
+
+```
+srs_log_tank        file;
+srs_log_file        /dev/null;
+srs_log_level       error;
+```
+
+**FFmpeg ingest log** (the `ffmpeg-ingest-stream-stream-edge01_thermal.log` files).
+`get_ff_log_enabled()` is defined as `get_ff_log_dir() != "/dev/null"`, so pointing the
+directory at `/dev/null` is the intended off switch — SRS then stops building the log
+filename and redirects the ingest FFmpeg's stdout/stderr to `/dev/null` instead:
+
+```
+ff_log_dir          /dev/null;
+ff_log_level        quiet;
+```
+
+**FFmpeg exec log** (the SRT push processes). These are *not* covered by `ff_log_dir` —
+they inherit SRS's stdout/stderr and land in the container log. They are left visible
+on purpose, since they are the only signal that the SRT push is working. To silence
+them too, append redirect tokens to each `publish` line:
+
+```
+publish  /usr/local/bin/ffmpeg ... &pbkeylen=16 1 > /dev/null 2 > /dev/null;
+```
+
+Changes to `push.srt.conf` require a rebuild (or a bind-mount, see
+[Optional entrypoint overrides](#optional-entrypoint-overrides)).
+
+**Re-enabling logs for debugging.** Rather than editing the file, both settings have
+env-var overrides that the SRS binary reads directly — no rebuild needed:
+
+```bash
+podman run --rm -it \
+  -e SRS_SERVER=192.168.1.250 -e DEVICE_NAME=edge01 \
+  -e SRS_SRS_LOG_TANK=console -e SRS_SRS_LOG_LEVEL=trace \
+  -e SRS_FF_LOG_DIR=./objs -e SRS_FF_LOG_LEVEL=info \
+  ... srs-push-srt:latest
+```
+
 ## Troubleshooting
 
 **Container exits instantly with `ERROR: DEVICE_NAME is not set`**
@@ -223,8 +279,9 @@ Mounting a modified config without rebuilding:
 
 ```bash
 podman run --rm -it \
+  --name srs \
   -e SRS_SERVER=192.168.1.250 -e DEVICE_NAME=edge01 \
   -v ./push.srt.conf:/usr/local/srs/push.srt.conf:ro \
-  -p 1935:1935 -p 8080:8080 -p 8000:8000/udp \
+  -p 1935:1935  -p 1985:1985 -p 8080:8080 -p 8000:8000/udp \
   srs-push-srt:latest
 ```
