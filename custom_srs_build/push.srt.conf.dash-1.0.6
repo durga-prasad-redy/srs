@@ -1,0 +1,308 @@
+# Edge device: ingest RTSP → local RTMP/WebRTC, and push encrypted SRT to server.
+# Local WebRTC play on this device; remote play on server.srt.conf.
+#
+# Before start:
+#   1) export SRS_SERVER to the SRS server IP
+#   2) export DEVICE_NAME to this device's unique name (streams are named
+#      ${DEVICE_NAME}_visual and ${DEVICE_NAME}_thermal under app "stream")
+#   3) set passphrase/pbkeylen to match server.srt.conf
+#
+# Start (SRS does not expand $VAR in exec URLs — use envsubst):
+#   export SRS_SERVER=192.168.1.250
+#   export DEVICE_NAME=edge01
+#   envsubst '$SRS_SERVER $DEVICE_NAME' < push.srt.conf > /tmp/push.srt.run.conf
+#   ./objs/srs -c /tmp/push.srt.run.conf
+#
+# Do NOT run ./objs/srs -c push.srt.conf directly — $SRS_SERVER and $DEVICE_NAME
+# must be substituted first.
+#
+# Local play is HTTPS-only, through the viewer in webapp/ (default https://<edge-ip>:8443).
+# SRS calls $PLAY_HOOK before every play and publish and rejects the client unless
+# that hook allows it. The viewer allows only loopback, so opening :1985, :8080,
+# or :1935 does not yield a stream. Do NOT add &codec=hevc unless the camera
+# actually publishes HEVC (H.265).
+#
+# Local HTTP-FLV:
+#   http://192.168.100.10:8080/stream/<DEVICE_NAME>_visual.flv
+#
+# Server play (after SRT push):
+#   http://<server-ip>:8080/players/whep.html?app=stream&stream=<DEVICE_NAME>_visual
+
+listen              1935;
+max_connections     1000;
+daemon              off;
+
+# ---- Logging: fully disabled ----
+# srs_log_tank has only two behaviours: "console" (stdout) or anything else (file).
+# There is no "disable" value — to drop SRS logs entirely, write them to /dev/null.
+# To get logs back, use: srs_log_tank console;  (optionally srs_log_level error;)
+srs_log_tank        file;
+srs_log_file        /dev/null;
+srs_log_level       error;
+
+# FFmpeg ingest logs. ff_log_dir /dev/null is the documented "off" switch:
+# get_ff_log_enabled() is false when ff_log_dir == /dev/null, so SRS stops creating
+# objs/ffmpeg-ingest-<vhost>-<app>-<stream>.log and sends ffmpeg stdout/stderr to /dev/null.
+ff_log_dir          /dev/null;
+ff_log_level        quiet;
+
+http_api {
+    enabled         on;
+    listen          1985;
+}
+
+http_server {
+    enabled         on;
+    listen          8080;
+    dir             ./objs/nginx/html;
+}
+
+rtc_server {
+    enabled         on;
+    listen          8000; # UDP port — open this on the edge firewall
+    # Must be the IP that browsers use to reach THIS edge device, otherwise the
+    # SDP exchange succeeds but no media ever arrives.
+    # Set with -e CANDIDATE=<edge-ip>; the entrypoint defaults it to 192.168.100.10.
+    candidate       $CANDIDATE;
+}
+
+# Prometheus exporter config.
+exporter {
+    enabled         on;
+    listen          9972;
+    label           cn-beijing;
+    tag             cn-edge;
+}
+
+vhost __defaultVhost__ {
+    # Fail closed: if the viewer hook is down, every play and publish is rejected.
+    http_hooks {
+        enabled         on;
+        on_play         $PLAY_HOOK;
+        on_publish      $PLAY_HOOK;
+    }
+
+    http_remux {
+        enabled     on;
+        mount       [vhost]/[app]/[stream].flv;
+    }
+
+    rtc {
+        enabled     on;
+        rtmp_to_rtc on;
+        rtc_to_rtmp on;
+    }
+
+    # When ingest publishes to local RTMP, also push encrypted SRT to the server.
+    # NOTE: exec ffmpeg is NOT covered by ff_log_dir/ff_log_level — it inherits SRS
+    # stdout/stderr, so its output goes to the container log (podman logs), not a file.
+    # To silence it too, append these tokens to the publish line:  1 > /dev/null 2 > /dev/null
+    # SRT push is OFF unless the container gets SRT_PUSH=on (the entrypoint sets
+    # $SRT_PUSH_ENABLED). Turn it on only when an SRS server answers on $SRS_SERVER:10080
+    # AND the on_play hook admits this loopback ffmpeg. Otherwise edge-server denies the
+    # tokenless play, SRS respawns ffmpeg every ~3 s per stream and the journal floods.
+    exec {
+        enabled     $SRT_PUSH_ENABLED;
+        publish     /usr/local/bin/ffmpeg -f flv -i [url] -c copy -pes_payload_size 0 -f mpegts srt://$SRS_SERVER:10080?streamid=#!::r=[app]/[stream],m=publish&passphrase=ChangeMeSRT1&pbkeylen=16;
+    }
+}
+
+vhost stream {
+    http_hooks {
+        enabled         on;
+        on_play         $PLAY_HOOK;
+        on_publish      $PLAY_HOOK;
+    }
+
+    http_remux {
+        enabled     on;
+        mount       [vhost]/[app]/[stream].flv;
+    }
+
+    rtc {
+        enabled     on;
+        rtmp_to_rtc on;
+        rtc_to_rtmp on;
+    }
+
+    # When ingest publishes to local RTMP, also push encrypted SRT to the server.
+    # NOTE: exec ffmpeg is NOT covered by ff_log_dir/ff_log_level — it inherits SRS
+    # stdout/stderr, so its output goes to the container log (podman logs), not a file.
+    # To silence it too, append these tokens to the publish line:  1 > /dev/null 2 > /dev/null
+    # SRT push is OFF unless the container gets SRT_PUSH=on (the entrypoint sets
+    # $SRT_PUSH_ENABLED). Turn it on only when an SRS server answers on $SRS_SERVER:10080
+    # AND the on_play hook admits this loopback ffmpeg. Otherwise edge-server denies the
+    # tokenless play, SRS respawns ffmpeg every ~3 s per stream and the journal floods.
+    exec {
+        enabled     $SRT_PUSH_ENABLED;
+        publish     /usr/local/bin/ffmpeg -f flv -i [url] -c copy -pes_payload_size 0 -f mpegts srt://$SRS_SERVER:10080?streamid=#!::r=[app]/[stream],m=publish&passphrase=ChangeMeSRT1&pbkeylen=16;
+    }
+
+    # ---- ingest: visual → local RTMP (WebRTC) + exec SRT to server ----
+    ingest ${DEVICE_NAME}_visual {
+        enabled      on;
+        input {
+            type     stream;
+            url      rtsp://192.168.100.54/live2.sdp;
+        }
+#        ffmpeg       objs/ffmpeg/bin/ffmpeg;
+        ffmpeg       /usr/local/bin/ffmpeg;
+        engine {
+            enabled  on;
+            perfile {
+                # FFmpeg 7.1.1: timeout is the RTSP socket I/O limit, in microseconds.
+                # A stalled camera used to leave ffmpeg running, so SRS never respawned the ingest.
+                # stimeout is removed and makes ffmpeg exit at startup. rw_timeout does not arm this limit.
+                timeout             15000000;
+                rtsp_transport      tcp;
+                probesize           20000000;
+                analyzeduration     10000000;
+                max_delay           10000000;
+                reorder_queue_size  10000;
+                fflags              +genpts;
+                # SRS adds -re; with the probe buffer it kept a permanent delay. readrate overrides -re.
+                readrate            100;
+            }
+            # ffmpeg's tee needs an explicit map, and codec tag 0 so FLV and DASH both accept the copied video.
+            vfilter {
+                map         0:v:0;
+                tag:v       0;
+            }
+            # Cameras are video-only. Relay video as is, with no fake audio track.
+            vcodec          copy;
+            acodec          an;
+            # One camera connection, two outputs: local RTMP (WebRTC/WHEP/HTTP-FLV) and DASH files
+            # served by http_server at /stream/${DEVICE_NAME}_visual.mpd.
+            # SRS's own dash {} writes no MPD for video-only streams and labels HEVC as avc1, so ffmpeg writes DASH.
+            # onfail=ignore: a DASH write error never stops the RTMP leg. remove_at_exit cleans up on restart.
+            oformat         tee;
+            output   [f=flv:onfail=abort]rtmp://127.0.0.1:1935/stream/${DEVICE_NAME}_visual|[f=dash:onfail=ignore:seg_duration=2:window_size=5:extra_window_size=3:remove_at_exit=1:init_seg_name=${DEVICE_NAME}_visual-init-$RepresentationID$.$ext$:media_seg_name=${DEVICE_NAME}_visual-$RepresentationID$-$Number%05d$.$ext$]./objs/nginx/html/stream/${DEVICE_NAME}_visual.mpd;
+        }
+    }
+
+    # ---- ingest: thermal → local RTMP (WebRTC) + exec SRT to server ----
+    ingest ${DEVICE_NAME}_thermal {
+        enabled      on;
+        input {
+            type     stream;
+            url      rtsp://192.168.100.10:8554/live/t_stream_enc;
+        }
+#        ffmpeg       objs/ffmpeg/bin/ffmpeg;
+        ffmpeg       /usr/local/bin/ffmpeg;
+        engine {
+            enabled  on;
+            perfile {
+                # FFmpeg 7.1.1: timeout is the RTSP socket I/O limit, in microseconds.
+                # A stalled camera used to leave ffmpeg running, so SRS never respawned the ingest.
+                # stimeout is removed and makes ffmpeg exit at startup. rw_timeout does not arm this limit.
+                timeout             15000000;
+                rtsp_transport      tcp;
+                probesize           20000000;
+                analyzeduration     10000000;
+                # SRS adds -re to every ingest; with the fps probe (~20 frames, 2 s at fusion's
+                # 10 fps) -re keeps that backlog as permanent delay. readrate overrides -re.
+                readrate            100;
+                max_delay           10000000;
+                reorder_queue_size  10000;
+                fflags              +genpts;
+            }
+            # ffmpeg's tee needs an explicit map, and codec tag 0 so FLV and DASH both accept the copied video.
+            vfilter {
+                map         0:v:0;
+                tag:v       0;
+            }
+            # Cameras are video-only. Relay video as is, with no fake audio track.
+            vcodec          copy;
+            acodec          an;
+            # One camera connection, two outputs: local RTMP (WebRTC/WHEP/HTTP-FLV) and DASH files
+            # served by http_server at /stream/${DEVICE_NAME}_thermal.mpd.
+            # SRS's own dash {} writes no MPD for video-only streams and labels HEVC as avc1, so ffmpeg writes DASH.
+            # onfail=ignore: a DASH write error never stops the RTMP leg. remove_at_exit cleans up on restart.
+            oformat         tee;
+            output   [f=flv:onfail=abort]rtmp://127.0.0.1:1935/stream/${DEVICE_NAME}_thermal|[f=dash:onfail=ignore:seg_duration=2:window_size=5:extra_window_size=3:remove_at_exit=1:init_seg_name=${DEVICE_NAME}_thermal-init-$RepresentationID$.$ext$:media_seg_name=${DEVICE_NAME}_thermal-$RepresentationID$-$Number%05d$.$ext$]./objs/nginx/html/stream/${DEVICE_NAME}_thermal.mpd;
+        }
+    }
+        ingest ${DEVICE_NAME}_fusion {
+        enabled      on;
+        input {
+            type     stream;
+            url      rtsp://192.168.100.10:8554/live/f_stream_enc;
+        }
+#        ffmpeg       objs/ffmpeg/bin/ffmpeg;
+        ffmpeg       /usr/local/bin/ffmpeg;
+        engine {
+            enabled  on;
+            perfile {
+                # FFmpeg 7.1.1: timeout is the RTSP socket I/O limit, in microseconds.
+                # A stalled camera used to leave ffmpeg running, so SRS never respawned the ingest.
+                # stimeout is removed and makes ffmpeg exit at startup. rw_timeout does not arm this limit.
+                timeout             15000000;
+                rtsp_transport      tcp;
+                probesize           20000000;
+                analyzeduration     10000000;
+                # SRS adds -re to every ingest; with the fps probe (~20 frames, 2 s at fusion's
+                # 10 fps) -re keeps that backlog as permanent delay. readrate overrides -re.
+                readrate            100;
+                max_delay           10000000;
+                reorder_queue_size  10000;
+                fflags              +genpts;
+            }
+            # ffmpeg's tee needs an explicit map, and codec tag 0 so FLV and DASH both accept the copied video.
+            vfilter {
+                map         0:v:0;
+                tag:v       0;
+            }
+            # Cameras are video-only. Relay video as is, with no fake audio track.
+            vcodec          copy;
+            acodec          an;
+            # One camera connection, two outputs: local RTMP (WebRTC/WHEP/HTTP-FLV) and DASH files
+            # served by http_server at /stream/${DEVICE_NAME}_fusion.mpd.
+            # SRS's own dash {} writes no MPD for video-only streams and labels HEVC as avc1, so ffmpeg writes DASH.
+            # onfail=ignore: a DASH write error never stops the RTMP leg. remove_at_exit cleans up on restart.
+            oformat         tee;
+            output   [f=flv:onfail=abort]rtmp://127.0.0.1:1935/stream/${DEVICE_NAME}_fusion|[f=dash:onfail=ignore:seg_duration=2:window_size=5:extra_window_size=3:remove_at_exit=1:init_seg_name=${DEVICE_NAME}_fusion-init-$RepresentationID$.$ext$:media_seg_name=${DEVICE_NAME}_fusion-$RepresentationID$-$Number%05d$.$ext$]./objs/nginx/html/stream/${DEVICE_NAME}_fusion.mpd;
+        }
+    }
+
+
+        ingest ${DEVICE_NAME}_varifocal {
+        enabled      on;
+        input {
+            type     stream;
+            url      rtsp://192.168.100.55/live1.sdp;
+        }
+#        ffmpeg       objs/ffmpeg/bin/ffmpeg;
+        ffmpeg       /usr/local/bin/ffmpeg;
+        engine {
+            enabled  on;
+            perfile {
+                # FFmpeg 7.1.1: timeout is the RTSP socket I/O limit, in microseconds.
+                # A stalled camera used to leave ffmpeg running, so SRS never respawned the ingest.
+                # stimeout is removed and makes ffmpeg exit at startup. rw_timeout does not arm this limit.
+                timeout             15000000;
+                rtsp_transport      tcp;
+                probesize           20000000;
+                analyzeduration     10000000;
+                max_delay           10000000;
+                reorder_queue_size  10000;
+                fflags              +genpts;
+                # SRS adds -re; with the probe buffer it kept a permanent delay. readrate overrides -re.
+                readrate            100;
+            }
+            # ffmpeg's tee needs an explicit map, and codec tag 0 so FLV and DASH both accept the copied video.
+            vfilter {
+                map         0:v:0;
+                tag:v       0;
+            }
+            # Cameras are video-only. Relay video as is, with no fake audio track.
+            vcodec          copy;
+            acodec          an;
+            # One camera connection, two outputs: local RTMP (WebRTC/WHEP/HTTP-FLV) and DASH files
+            # served by http_server at /stream/${DEVICE_NAME}_varifocal.mpd.
+            # SRS's own dash {} writes no MPD for video-only streams and labels HEVC as avc1, so ffmpeg writes DASH.
+            # onfail=ignore: a DASH write error never stops the RTMP leg. remove_at_exit cleans up on restart.
+            oformat         tee;
+            output   [f=flv:onfail=abort]rtmp://127.0.0.1:1935/stream/${DEVICE_NAME}_varifocal|[f=dash:onfail=ignore:seg_duration=2:window_size=5:extra_window_size=3:remove_at_exit=1:init_seg_name=${DEVICE_NAME}_varifocal-init-$RepresentationID$.$ext$:media_seg_name=${DEVICE_NAME}_varifocal-$RepresentationID$-$Number%05d$.$ext$]./objs/nginx/html/stream/${DEVICE_NAME}_varifocal.mpd;
+        }
+    }
+}
