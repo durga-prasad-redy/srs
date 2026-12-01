@@ -71,21 +71,25 @@ media never arrives.
 ## Run as edge
 
 ```bash
-podman run -d --restart=always --name srs-edge \
+podman run -d --name srs-edge \
   -e SRS_ROLE=edge \
   -e SRS_SERVER=192.168.1.250 \
   -e DEVICE_NAME=edge01 \
   -e CANDIDATE=192.168.100.10 \
   --network host \
-  srs-push-srt:latest
+   ghcr.io/outdu-git1/srs:1.0.0
 ```
 
 Outbound: connects to `${SRS_SERVER}:10080/udp` for the SRT push.
 
+Start the [HTTPS viewer](#secure-https-viewer) before this container. The edge config
+calls it on `127.0.0.1:8090` before every play and publish. With the hook down, SRS
+rejects playback and the local SRT ffmpeg cannot read the stream either.
+
 ## Run as server
 
 ```bash
-podman run -d --restart=always --name srs-server \
+podman run -d --name srs-server \
   -e SRS_ROLE=server \
   -e CANDIDATE=192.168.1.250 \
   -p 1935:1935 \
@@ -94,7 +98,7 @@ podman run -d --restart=always --name srs-server \
   -p 8000:8000/udp \
   -p 10080:10080/udp \
   -p 9972:9972 \
-  srs-push-srt:latest
+   ghcr.io/outdu-git1/srs:1.0.0
 ```
 
 The server role adds **10080/udp** for SRT ingest — without it no edge can publish.
@@ -143,11 +147,12 @@ curl -s http://localhost:1985/api/v1/streams | python3 -m json.tool
 curl -sI http://localhost:8080/stream/edge01_visual.flv      # HTTP-FLV
 ```
 
-Play on the edge itself:
+Play on the edge itself through the HTTPS viewer (port 8443), not the open
+player on 8080. The edge hook rejects play and publish unless the client is
+loopback, which only the viewer (after sign-in) and the local ingest are.
 
 ```
-http://<edge-ip>:8080/players/whep.html?app=stream&stream=edge01_visual
-http://<edge-ip>:8080/players/whep.html?app=stream&stream=edge01_thermal
+https://<edge-ip>:8443
 ```
 
 Play from the server (after the SRT push connects):
@@ -160,6 +165,77 @@ Add `&codec=hevc` when the camera publishes H.265 — SRS advertises both H264 a
 tracks for RTMP-sourced streams (`srs_app_rtc_source.cpp:527-543`), so this works
 identically in both roles. Requesting a codec the stream doesn't carry fails the SDP
 exchange outright.
+
+## Secure HTTPS viewer
+
+`webapp/` is a React wall for the four edge streams: visual, thermal, fusion, and
+varifocal. Browsers talk only to its HTTPS port. It signs the user in with a
+cookie, then proxies WHEP to SRS on `127.0.0.1:1985`. Another UI integrates the
+same way; the contract is [webapp/INTEGRATION.md](webapp/INTEGRATION.md).
+
+`push.srt.conf` calls `PLAY_HOOK` (default `http://127.0.0.1:8090/srs/hook`) on
+`on_play` and `on_publish`. The viewer answers that hook. A publish is allowed
+only from loopback, which is how the camera ingest stays up. A play is allowed
+only from loopback and only with the short playback JWT the viewer signed for
+that user and that stream after checking the camera list. Opening 1985, 8080, or 1935 does
+not yield video. The viewer also sends `Authorization: Bearer` on the WHEP
+request. The entrypoint turns SRS bearer auth on for `/rtc/` when
+`SRS_BEARER_TOKEN` is set and this SRS binary accepts `type bearer`. The
+8.0.3 binary built on 2026-06-02 does not, so that check stays off and the
+playback JWT on the hook is what allows playback. WebRTC media still uses UDP
+8000; that path is DTLS-SRTP and only exists after the HTTPS signaling succeeds.
+`CANDIDATE` must still be an address the browser can reach.
+
+Run it on the edge host, with the SRS container on `--network host`, so both
+share `127.0.0.1`. Start the viewer first.
+
+```bash
+cd webapp
+npm ci
+npm run build
+export VIEWER_PASSWORD='a long passphrase'
+export SRS_BEARER_TOKEN='a-long-srs-bearer-token'
+export JWT_SECRET='a-long-jwt-signing-secret-value'
+export DEVICE_NAME=edge01
+export CERT_HOST=192.168.100.10   # IP or DNS name the browser uses
+npm start
+```
+
+Open `https://192.168.100.10:8443`. The first run writes a certificate under
+`$CERT_DIR` (default `/tmp/srs-viewer-certs`). Trust it once, or bring your own
+with `TLS_CERT` and `TLS_KEY`.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `VIEWER_PASSWORD` | required, 12+ chars, unless `VIEWER_ACL` is set | Sign-in password. That user may watch every camera, or only `VIEWER_CAMERAS` |
+| `VIEWER_USER` | `viewer` | Sign-in username |
+| `VIEWER_CAMERAS` | all four | Comma-separated keys for `VIEWER_USER`: `visual,thermal,fusion,varifocal` |
+| `VIEWER_ACL` |  | JSON list of `{username, password, cameras}` when one password is not enough. Replaces `VIEWER_USER` |
+| `SRS_BEARER_TOKEN` | required, 16+ chars `[A-Za-z0-9._~-]` | Service token the viewer sends as `Authorization: Bearer`. Same value on the edge container enables SRS bearer auth when the binary supports it |
+| `JWT_SECRET` | required, 32+ chars, no spaces | Signs the session cookie and the 15-second playback JWT that `on_play` verifies |
+| `DEVICE_NAME` | `edge01` | Same name the edge container uses. Stream names are `${DEVICE_NAME}_visual` and the three siblings |
+| `CERT_HOST` |  | Comma-separated names or IPs to put on the generated certificate |
+| `HTTPS_PORT` | `8443` | Viewer listen port |
+| `SRS_HTTP_API` | `http://127.0.0.1:1985` | SRS HTTP API the proxy calls |
+| `TLS_CERT` / `TLS_KEY` |  | PEM files. When set, no certificate is generated |
+| `PLAY_HOOK` | `http://127.0.0.1:8090/srs/hook` | Edge container env. Must stay on loopback and match `HOOK_PORT` |
+
+The image has to include the hook config. Rebuild `srs-push-srt`, or bind-mount
+both `push.srt.conf` and `entrypoint.sh`. An image built before this change
+leaves `$PLAY_HOOK` unsubstituted and SRS will not start.
+
+There is a container image for the viewer too. Its build context is `webapp/`:
+
+```bash
+podman build -f Dockerfile -t srs-viewer .
+podman run -d --name srs-viewer --network host \
+  -e VIEWER_PASSWORD='a long passphrase' \
+  -e SRS_BEARER_TOKEN='a-long-srs-bearer-token' \
+  -e JWT_SECRET='a-long-jwt-signing-secret-value' \
+  -e DEVICE_NAME=edge01 \
+  -e CERT_HOST=192.168.100.10 \
+  srs-viewer
+```
 
 ## Copy the image to another device
 
